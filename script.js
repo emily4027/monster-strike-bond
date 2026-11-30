@@ -5,18 +5,22 @@
 document.addEventListener('DOMContentLoaded', () => {
     'use strict';
     const L = window.BondLogic;
+    const S = window.BondTabSync;
+    // 瀏覽器快取到不同版本的檔案：不啟動，避免用錯的邏輯存檔
+    if (!L || !S || !L.mergeAfterCloudSave) {
+        document.getElementById('cloudStatusText').textContent = '網頁已更新，請重新整理';
+        return;
+    }
+    const { hasAnyData } = S;
 
     // ---------------- 常數 ----------------
     const THIS_TOOL_ID = 'bond';
     const CLOUD_COLLECTION = 'bond_data';
     const CLOUD_DOC = 'bond_tracker';
-    const LOCAL_DATA_KEY = 'bond_tracker_data_v1';         // localStorage：本機資料
-    const UNSYNCED_KEY = 'bond_unsynced_v1';               // localStorage：有還沒存到雲端的修改
-    const SYNC_BASE_PREFIX = 'bond_sync_base_v1_';         // localStorage：上次和雲端同步時的資料 (三方合併基準)
-    const LAST_UID_KEY = 'bond_last_uid_v1';               // localStorage：本機資料最後對應的雲端帳號
     const CURRENT_ACCOUNT_KEY = 'bond_current_account_v1'; // localStorage：目前選的帳號
     const USER_CACHE_KEY = 'bond_user_cache_v1';           // sessionStorage：登入者資訊 (避免按鈕閃爍)
     const CLOUD_SAVE_DELAY_MS = 1000;
+    const CLOUD_LOCK_WAIT_MS = 15000;
     const TOAST_DURATION_MS = 3500;
     const TOAST_ACTION_DURATION_MS = 8000;
     const TOAST_COLORS = { error: '#dc3545', info: '#0d6efd', success: '#28a745', reward: '#c2185b' };
@@ -28,22 +32,38 @@ document.addEventListener('DOMContentLoaded', () => {
     let currentUser = null;
     let isCloudMode = false;
     let isCloudLoading = false;
-    let knownCloudStamp = null;
     let saveTimer = null;
     let hasPendingCloudSave = false;
     let lastRenderedDate = L.getGameDate();
     let cloudLoadFailed = false;      // 雲端載入失敗：網路恢復 (online) 時自動重試
-    let staleFromOtherTab = false;    // 別的分頁改過本機資料：這個分頁不再寫入，請使用者重新整理
+    let lastDirtyRetrySig = null;
+    let authRevision = 0;
+    let wipeBackup = null;
 
     const $ = (id) => document.getElementById(id);
     const today = () => L.getGameDate();
 
     // ---------------- 儲存空間 (可能被封鎖，一律包 try/catch) ----------------
+    let warnedStorageWrite = false;
+    function storageWriteFailed() {
+        if (!warnedStorageWrite) {
+            warnedStorageWrite = true;
+            syncNotice('本機儲存空間寫入失敗，修改可能沒存到這台電腦，請先下載備份。', 'error');
+        }
+        return false;
+    }
     const store = {
-        get(k, s = localStorage) { try { return s.getItem(k); } catch (e) { return null; } },
-        set(k, v, s = localStorage) { try { s.setItem(k, v); } catch (e) { /* 忽略 */ } },
-        del(k, s = localStorage) { try { s.removeItem(k); } catch (e) { /* 忽略 */ } },
+        get(k, session = false) { try { return (session ? sessionStorage : localStorage).getItem(k); } catch (e) { return null; } },
+        set(k, v, session = false) {
+            try { (session ? sessionStorage : localStorage).setItem(k, v); return true; }
+            catch (e) { return session ? false : storageWriteFailed(); }
+        },
+        del(k, session = false) {
+            try { (session ? sessionStorage : localStorage).removeItem(k); return true; }
+            catch (e) { return session ? false : storageWriteFailed(); }
+        },
     };
+    const tabState = S.createTabState({ store, today });
 
     // ---------------- DOM 工具：一律用 textContent，不拼 innerHTML ----------------
     function h(tag, attrs = {}, ...children) {
@@ -83,6 +103,18 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     function hideToast() { $('toast').classList.remove('show'); }
 
+    // 同一次操作的同步提示等表單的操作訊息顯示後再一起送出。
+    let syncNotices = [];
+    function syncNotice(message, type = 'info') {
+        if (syncNotices.length === 0) queueMicrotask(() => {
+            const notices = syncNotices;
+            syncNotices = [];
+            const error = notices.some((notice) => notice.type === 'error');
+            showToast(notices.map((notice) => notice.message).join(' '), error ? 'error' : notices[0].type);
+        });
+        syncNotices.push({ message, type });
+    }
+
     // 沒被接住的非同步錯誤：提示使用者（10 秒內只提示一次，避免洗版）
     let lastErrorToast = 0;
     window.addEventListener('unhandledrejection', (e) => {
@@ -107,48 +139,41 @@ document.addEventListener('DOMContentLoaded', () => {
     const findBond = (acc, bondId) => acc.bonds.find((b) => b.id === bondId);
 
     function loadLocal() {
-        const raw = store.get(LOCAL_DATA_KEY);
-        if (raw) {
-            try { data = L.normalizeData(L.sanitizeData(JSON.parse(raw)), today()).data; }
-            catch (e) {
-                console.warn('本機資料格式損毀，已另存備份', e);
-                store.set(LOCAL_DATA_KEY + '_corrupt_backup', raw);
-                data = L.emptyData();
-            }
-        }
+        data = tabState.open();
         const saved = store.get(CURRENT_ACCOUNT_KEY);
         currentAccountId = data.accounts.some((a) => a.id === saved) ? saved : (data.accounts[0] || {}).id || null;
     }
 
-    const saveLocal = () => store.set(LOCAL_DATA_KEY, JSON.stringify(data));
-    const setUnsynced = (flag) => (flag ? store.set(UNSYNCED_KEY, '1') : store.del(UNSYNCED_KEY));
-    const hasUnsynced = () => store.get(UNSYNCED_KEY) === '1';
-
-    // 每次修改後呼叫：一律存本機；雲端模式再延遲寫入 Firestore
-    function saveData() {
-        saveLocal();
-        setUnsynced(true);
-        if (isCloudMode && currentUser && !isCloudLoading) {
-            updateCloudStatus('saving', '儲存中...');
-            hasPendingCloudSave = true;
-            clearTimeout(saveTimer);
-            saveTimer = setTimeout(saveToCloud, CLOUD_SAVE_DELAY_MS);
-        } else if (!isCloudMode) {
-            updateCloudStatus('offline', '離線模式 (已存本機)');
-        }
+    const canSaveToCloud = () => currentUser && isCloudMode && !isCloudLoading && !cloudLoadFailed;
+    function scheduleCloudSave() {
+        if (!canSaveToCloud()) return;
+        updateCloudStatus('saving', '儲存中...');
+        hasPendingCloudSave = true;
+        clearTimeout(saveTimer);
+        saveTimer = setTimeout(saveToCloud, CLOUD_SAVE_DELAY_MS);
     }
 
     // 修改資料的唯一入口：改完存檔、重畫
     // 改完後統一整理：自己帳號隊友的名稱 / 等級跟著更新、失效的修正場數清掉 (bond.js normalizeData)
     function commit(mutate) {
-        if (staleFromOtherTab) { warnStaleTab(); return; }
-        const before = JSON.parse(JSON.stringify(data));
+        const before = clone(data);
         mutate();
         // 自己兩個帳號之間的羈絆是同一段：這次改了哪一邊，就複製到另一邊
         data = L.mirrorOwnPairs(before, data, today());
         const n = L.normalizeData(data, today());
-        data = n.data;
-        saveData();
+        const saved = tabState.write(n.data, { before, userUid: currentUser && currentUser.uid });
+        data = saved.data;
+        const loss = downloadMergeLoss(saved);
+        if (loss) syncNotice(loss);
+        if (saved.localOnlyWipe) syncNotice('沒有登入這份資料的帳號，只刪除這台電腦上的資料，雲端資料不受影響。');
+        lastDirtyRetrySig = null;
+        scheduleCloudSave();
+        // 別的分頁已換帳號、登出或登入，這分頁又沒連上雲端：修改只在記憶體，要講明白
+        if (!tabState.attached() && !canSaveToCloud() && !isCloudLoading) {
+            updateCloudStatus('offline', '修改沒有存到這台電腦，請下載備份後重新整理');
+            syncNotice('這個工具的登入狀態在別的分頁變了，這個分頁的修改沒有存到這台電腦，請先下載備份，再重新整理。', 'error');
+        }
+        fixCurrentAccount();
         render();
         if (n.cleared > 0) showToast(`等級差或每場體力變了，${n.cleared} 段羈絆的場數已重新估算`, 'info');
     }
@@ -168,137 +193,246 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     function checkAuthCache() {
-        const cached = store.get(USER_CACHE_KEY, sessionStorage);
+        const cached = store.get(USER_CACHE_KEY, true);
         if (!cached) return;
-        try { renderAuthUI(JSON.parse(cached)); } catch (e) { store.del(USER_CACHE_KEY, sessionStorage); }
+        try { renderAuthUI(JSON.parse(cached)); } catch (e) { store.del(USER_CACHE_KEY, true); }
     }
 
     // 雲端文件路徑：有共用檔就用 PATHS.bondTracker，否則退回自己拼（結果相同）
     const bondTrackerPath = (uid) => window.MSShared
         ? window.MSShared.PATHS.bondTracker(window.envAppId, uid)
         : ['artifacts', window.envAppId || 'default-app-id', 'users', uid, CLOUD_COLLECTION, CLOUD_DOC];
-    const cloudRef = () => window.doc(window.db, ...bondTrackerPath(currentUser.uid));
+    const cloudRef = (uid) => window.doc(window.db, ...bondTrackerPath(uid));
+    const localBackupName = () => `bond_local_backup_${today()}.json`;
+    const cloudBackupName = () => `bond_cloud_backup_${today()}.json`;
+    const WIPE_BACKUP_NOTE = '「刪除全部帳號」還沒上傳，重新登入後雲端資料會再出現；已下載備份檔，登入後載入它就會再刪一次。';
 
-    function readSyncBase(uid) {
-        try {
-            const raw = store.get(SYNC_BASE_PREFIX + uid);
-            return raw ? L.sanitizeData(JSON.parse(raw)) : null;
-        } catch (e) { return null; }
+    function downloadMergeLoss({ merge, local, remote }, remoteName = localBackupName, remoteBackedUp = false) {
+        if (!merge) return '';
+        if (merge.lostLocal) downloadJson(local, localBackupName());
+        if (merge.lostRemote && !remoteBackedUp) downloadJson(remote, remoteName());
+        const count = merge.lostLocal + merge.lostRemote;
+        return count ? `${count} 筆修改所屬的帳號已被刪除，已下載備份` : '';
     }
-    const writeSyncBase = (uid, d) => store.set(SYNC_BASE_PREFIX + uid, JSON.stringify(d));
 
-    // 寫入雲端：version / lastUpdated 和上次看到的不同 → 其他裝置改過，先三方合併再寫入
-    async function saveToCloud() {
-        hasPendingCloudSave = false;
-        if (!currentUser || !isCloudMode || isCloudLoading) return;
-        const uid = currentUser.uid;
-        const localSnapshot = clone(data);
-        const base = readSyncBase(uid) || L.emptyData();
-        try {
-            const ref = cloudRef();
-            const stamp = Date.now();
-            const result = await window.runTransaction(window.db, async (tx) => {
-                const snap = await tx.get(ref);
-                const remoteRaw = snap.exists() ? snap.data() : null;
-                const current = L.cloudStampOf(remoteRaw);
-                let written = localSnapshot;
-                let merge = null;
-                if (!L.sameStamp(current, knownCloudStamp)) {
-                    merge = L.mergeData(base, localSnapshot, L.sanitizeData(remoteRaw));
-                    written = L.normalizeData(merge.data, today()).data;
-                }
-                const version = current.version + 1;
-                tx.set(ref, { settings: written.settings, roster: written.roster, accounts: written.accounts, version, lastUpdated: new Date(stamp) }, { merge: true });
-                return { written, merge, version };
-            });
-            if (!currentUser || currentUser.uid !== uid) return;
+    function backupCloudWipe(uid, cloud) {
+        if (!hasAnyData(cloud)) return false;
+        if (!wipeBackup || wipeBackup.uid !== uid || !L.sameData(wipeBackup.cloud, cloud)) {
+            downloadJson(cloud, cloudBackupName());
+            wipeBackup = { uid, cloud };
+            syncNotice('刪除前的雲端資料已下載備份。');
+        }
+        return true;
+    }
 
-            knownCloudStamp = { version: result.version, updatedAt: stamp };
-            writeSyncBase(uid, result.written);
-            if (result.merge) {
-                // 套用合併結果，同時保留存檔期間又做的修改
-                data = L.normalizeData(L.mergeData(localSnapshot, data, result.written).data, today()).data;
-                saveLocal();
-                render();
-                showToast('雲端資料已被其他裝置更新，已自動合併兩邊的修改。' + L.conflictNote(result.merge.conflicts), 'info');
-            }
-            const stillDirty = !L.sameData(data, result.written);
-            setUnsynced(stillDirty);
-            if (stillDirty) saveData();
-            else updateCloudStatus('online', '雲端就緒 (已同步)');
-        } catch (error) {
-            console.error('[CLOUD] 存檔失敗', error);
-            updateCloudStatus('offline', '儲存失敗 (修改先存在本機)');
+    function pullFromOtherTabs() {
+        const result = tabState.pull(data);
+        data = result.data;
+        const loss = downloadMergeLoss(result);
+        if (loss) syncNotice(loss);
+        if (result.changed) {
+            fixCurrentAccount();
+            render();
         }
     }
 
-    const hasAnyData = (d) => d.accounts.length > 0;
+    function canUploadLocalEdits(uid) {
+        const base = tabState.baseFor(uid);
+        return tabState.getOwner() === uid && tabState.hasLocalEdits(data)
+            && (!S.isWiped(base, data) || tabState.isPendingWipe(data))
+            && (base || hasAnyData(data));
+    }
 
-    async function loadFromCloud() {
-        if (!currentUser) return;
-        const uid = currentUser.uid;
+    function schedulePulledChanges() {
+        if (canSaveToCloud() && !hasPendingCloudSave && canUploadLocalEdits(currentUser.uid)
+            && JSON.stringify(data) !== lastDirtyRetrySig) scheduleCloudSave();
+    }
+
+    // 同一台電腦的分頁輪流存取雲端；逾時或不支援時由交易的版本比對保護資料。
+    async function withCloudLock(task) {
+        if (!navigator.locks) return task();
+        let started = false;
         try {
-            const snap = await window.getDoc(cloudRef());
-            if (!currentUser || currentUser.uid !== uid) return;
-            isCloudLoading = false;
-            cloudLoadFailed = false;
-            const raw = snap.exists() ? snap.data() : null;
-            knownCloudStamp = L.cloudStampOf(raw);
-            const cloudData = L.sanitizeData(raw);
-            const oldBase = readSyncBase(uid);
+            return await navigator.locks.request('ms.bond.cloud', { signal: AbortSignal.timeout(CLOUD_LOCK_WAIT_MS) }, () => {
+                started = true;
+                return task();
+            });
+        } catch (error) {
+            if (started) throw error;
+            return task();
+        }
+    }
 
-            if (raw) {
-                // 本機有還沒上傳的修改：有同步基準就合併，沒有就以雲端為準並先下載備份
-                const unsyncedLocal = hasUnsynced() && hasAnyData(data) ? clone(data) : null;
-                writeSyncBase(uid, cloudData);
-                setUnsynced(false);
-                data = clone(cloudData);
-                let offlineChanges = 0;
-                let conflicts = 0;
-                if (unsyncedLocal && oldBase) {
-                    offlineChanges = L.countChanges(oldBase, unsyncedLocal);
-                    const merge = L.mergeData(oldBase, unsyncedLocal, cloudData);
-                    data = merge.data;
-                    conflicts = merge.conflicts;
-                }
-                // 舊版雲端資料 (沒有隊友名單) 在這裡轉換；和雲端不同就會在下面存回去
-                data = L.normalizeData(data, today()).data;
-                saveLocal();
+    function saveToCloud() {
+        const revision = authRevision;
+        hasPendingCloudSave = false;
+        return withCloudLock(() => saveToCloudLocked(revision));
+    }
+
+    async function saveToCloudLocked(revision) {
+        if (revision !== authRevision || !canSaveToCloud()) return;
+        const uid = currentUser.uid;
+        pullFromOtherTabs();
+        if (!canUploadLocalEdits(uid)) {
+            if (!tabState.isDirty(data)) updateCloudStatus('online', '雲端就緒 (已同步)');
+            else updateCloudStatus('offline', '未上傳 (修改先存在本機)');
+            return;
+        }
+        const snapshot = clone(data);
+        const base = tabState.baseFor(uid);
+        const knownStamp = tabState.getStamp();
+        const wiped = tabState.isPendingWipe(data);
+        try {
+            const ref = cloudRef(uid);
+            const updatedAt = Date.now();
+            const result = await window.runTransaction(window.db, async (tx) => {
+                const snap = await tx.get(ref);
+                if (revision !== authRevision) throw new Error('登入狀態已變更');
+                const raw = snap.exists() ? snap.data() : null;
+                const resolved = S.resolveCloudWrite({ data: raw, knownStamp, base, snapshot, today: today() });
+                const { written, version } = resolved;
+                // 交易重跑時，同一份資料只下載一次。備份完成才送出刪除。
+                const backedUp = wiped && resolved.merge && backupCloudWipe(uid, resolved.remote);
+                tx.set(ref, { settings: written.settings, roster: written.roster, accounts: written.accounts,
+                    version, lastUpdated: new Date(updatedAt) }, { merge: true });
+                return { ...resolved, backedUp };
+            });
+            if (revision !== authRevision) return;
+
+            const synced = tabState.commitCloudSave({ uid, snapshot, written: result.written,
+                stamp: { version: result.version, updatedAt }, data });
+            const changed = !L.sameData(data, synced.data);
+            data = synced.data;
+            if (changed || result.merge) {
                 fixCurrentAccount();
                 render();
-                if (!L.sameData(data, cloudData)) saveData();
+            }
+            const writeLoss = downloadMergeLoss({ ...result, local: snapshot }, cloudBackupName, result.backedUp);
+            const pullLoss = downloadMergeLoss(synced.pulled);
+            const saveLoss = downloadMergeLoss(synced, cloudBackupName);
+            if (result.merge) syncNotice('雲端資料已被其他裝置更新，已自動合併兩邊的修改。' + L.conflictNote(result.merge.conflicts));
+            [writeLoss, pullLoss, saveLoss].filter(Boolean).forEach((note) => syncNotice(note));
 
-                if (offlineChanges > 0) showToast(`已載入雲端資料，並合併 ${offlineChanges} 筆離線時的修改` + L.conflictNote(conflicts), conflicts > 0 ? 'info' : 'success');
-                else if (unsyncedLocal && !oldBase && !L.sameData(unsyncedLocal, cloudData)) {
-                    downloadJson(unsyncedLocal, `bond_local_backup_${today()}.json`);
-                    showToast('本機有還沒上傳的資料，已下載備份，並改用雲端資料。', 'info');
-                } else showToast('已載入雲端資料');
-                updateCloudStatus('online', '雲端就緒 (已載入)');
-            } else if (hasAnyData(data)) {
-                writeSyncBase(uid, L.emptyData());
-                const lastUid = store.get(LAST_UID_KEY);
-                const upload = !lastUid || lastUid === uid || confirm(
-                    '本機還留著另一個帳號的資料，而目前登入的帳號在雲端還沒有資料。\n\n' +
-                    '按「確定」：上傳到目前登入的帳號。\n按「取消」：不上傳，並清空本機資料。');
-                if (upload) { saveData(); showToast('已將本機資料同步到雲端', 'info'); }
-                else {
-                    data = L.emptyData();
-                    saveLocal();
-                    setUnsynced(false);
-                    fixCurrentAccount();
-                    render();
-                    updateCloudStatus('online', '雲端就緒 (尚無資料)');
+            if (synced.dirty) {
+                const sig = JSON.stringify(data);
+                if (sig !== lastDirtyRetrySig && canUploadLocalEdits(uid)) {
+                    lastDirtyRetrySig = sig;
+                    scheduleCloudSave();
                 }
             } else {
-                writeSyncBase(uid, L.emptyData());
-                updateCloudStatus('online', '雲端就緒 (尚無資料)');
+                lastDirtyRetrySig = null;
+                wipeBackup = null;
+                updateCloudStatus('online', '雲端就緒 (已同步)');
             }
-            store.set(LAST_UID_KEY, uid);
         } catch (error) {
-            // 讀不到雲端：改回離線模式，避免用本機資料覆蓋雲端；下次連上時再合併
+            if (revision !== authRevision) return;
+            console.error('[CLOUD] 存檔失敗', error);
+            if (tabState.attached()) updateCloudStatus('offline', '儲存失敗 (修改先存在本機)');
+            else {
+                // 別的分頁已換帳號或登出：這分頁的修改只在記憶體，關掉就會不見
+                updateCloudStatus('offline', '儲存失敗 (這台電腦也沒存到)');
+                backupLocalIfNeeded('這個分頁的修改沒有存到雲端，也沒有存到這台電腦，已下載備份，請重新整理。');
+            }
+        }
+    }
+
+    function backupLocalIfNeeded(message) {
+        if (!tabState.needsBackup(data) || tabState.alreadyExported(data)) return false;
+        downloadJson(data, localBackupName());
+        tabState.markExported(data);
+        syncNotice(tabState.isPendingWipe(data) ? WIPE_BACKUP_NOTE : message);
+        return true;
+    }
+
+    function reattachLocal() {
+        backupLocalIfNeeded('這個分頁還有修改沒上傳到雲端，已下載備份，並重新讀取本機資料。');
+        data = tabState.open();
+    }
+
+    function loadFromCloud() {
+        const revision = authRevision;
+        return withCloudLock(() => loadFromCloudLocked(revision));
+    }
+
+    async function loadFromCloudLocked(revision) {
+        if (revision !== authRevision || !currentUser) return;
+        const uid = currentUser.uid;
+        const stampKey = S.keys.stamp + uid;
+        try {
+            let snap;
+            for (let attempt = 0; attempt < 5; attempt++) {
+                const before = store.get(stampKey);
+                snap = await window.getDoc(cloudRef(uid));
+                if (revision !== authRevision) return;
+                if (store.get(stampKey) === before) break;
+                // 一直有別的分頁在存：拿舊快照套用會把版本倒退，當作載入失敗，之後再試
+                if (attempt === 4) throw new Error('讀取期間雲端資料一直被其他分頁更新');
+            }
+            if (!tabState.attached()) reattachLocal();
+            else pullFromOtherTabs();
+
+            const raw = snap.exists() ? snap.data() : null;
+            const cloud = L.sanitizeData(raw);
+            const base = tabState.baseFor(uid);
+            let next;
+            let wiped = false;
+            // 本機是別的帳號的「刪光待同步」：換帳號後就不會再套用，先備份並說明
+            if (tabState.getOwner() !== uid && tabState.isPendingWipe(data)) backupLocalIfNeeded('');
+            // 雲端沒有文件時不能當成「雲端是空的」，否則本機資料會被清掉
+            if (raw) {
+                const loaded = S.resolveCloudLoad({ local: data, base, cloud, hasEdits: tabState.hasLocalEdits(data),
+                    pendingWipe: tabState.isPendingWipe(data), today: today() });
+                const backedUp = loaded.wiped && backupCloudWipe(uid, cloud);
+                const loss = downloadMergeLoss({ ...loaded, local: data, remote: cloud }, cloudBackupName, backedUp);
+                if (loaded.unsyncedLocal && !tabState.alreadyExported(loaded.unsyncedLocal) && !L.sameData(loaded.unsyncedLocal, cloud)) {
+                    downloadJson(loaded.unsyncedLocal, localBackupName());
+                    syncNotice('本機有還沒上傳的資料，已下載備份，並改用雲端資料。');
+                } else if (loaded.changes > 0 && !backedUp) {
+                    syncNotice(`已載入雲端資料，並合併 ${loaded.changes} 筆離線時的修改`
+                        + L.conflictNote(loaded.merge.conflicts), loaded.merge.conflicts > 0 ? 'info' : 'success');
+                } else if (backedUp) syncNotice('已套用離線時刪除全部帳號的修改。');
+                else syncNotice('已載入雲端資料', 'success');
+                if (loss) syncNotice(loss);
+                next = loaded.data;
+                wiped = loaded.wiped;
+            } else {
+                const otherOwner = tabState.getOrigin();
+                const foreign = otherOwner && otherOwner !== uid;
+                // 還沒有帳號、只改過設定也要上傳；別的帳號的設定不帶過去
+                let upload = hasAnyData(data) || (!foreign && !L.sameData(data, L.emptyData()));
+                if (upload && foreign) {
+                    const before = store.get(stampKey);
+                    upload = confirm('本機還留著另一個帳號的資料，而目前登入的帳號在雲端還沒有資料。\n\n' +
+                        '按「確定」：上傳到目前登入的帳號。\n按「取消」：不上傳，並清空本機資料。');
+                    if (revision !== authRevision) return;
+                    if (!tabState.attached() || store.get(stampKey) !== before) return loadFromCloudLocked(revision);
+                    pullFromOtherTabs();
+                    if (!upload) backupLocalIfNeeded('本機還有修改沒上傳到雲端，已下載備份。');
+                }
+                next = upload ? data : cloud;
+                if (upload && hasAnyData(data)) syncNotice('將本機資料同步到雲端。');
+            }
+
+            const dirty = !L.sameData(next, cloud);
+            tabState.replaceForCloud(uid, next, cloud, L.cloudStampOf(raw), dirty, wiped);
+            data = next;
+            fixCurrentAccount();
+            render();
+            isCloudLoading = false;
+            cloudLoadFailed = false;
+            if (dirty) scheduleCloudSave();
+            else updateCloudStatus('online', raw ? '雲端就緒 (已載入)' : '雲端就緒 (尚無資料)');
+        } catch (error) {
+            if (revision !== authRevision) return;
             isCloudLoading = false;
             isCloudMode = false;
             cloudLoadFailed = true;
+            // 脫鉤的分頁先接回本機資料，之後的修改才真的會存在這台電腦
+            if (!tabState.attached()) {
+                reattachLocal();
+                fixCurrentAccount();
+                render();
+            }
             console.error('[CLOUD] 載入失敗', error);
             updateCloudStatus('offline', '雲端載入失敗 (修改先存在本機)');
             showToast('無法載入雲端資料，修改會先存在本機。網路恢復時會自動重試，也可以重新整理重新連線。', 'error',
@@ -306,48 +440,36 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    // 網路恢復：之前載入失敗就重新載入 (會和離線時的修改合併)；存檔失敗留下的修改也補存
+    // 網路恢復後重試載入，或補送未上傳的修改。
     window.addEventListener('online', () => {
-        if (!currentUser || staleFromOtherTab) return;
+        if (!currentUser) return;
         if (cloudLoadFailed && !isCloudLoading) {
             isCloudMode = true;
             isCloudLoading = true;
             updateCloudStatus('saving', '網路已恢復，重新從雲端載入...');
             loadFromCloud();
-        } else if (isCloudMode && !isCloudLoading && hasUnsynced()) {
-            saveData();
+        } else {
+            pullFromOtherTabs();
+            lastDirtyRetrySig = null;
+            schedulePulledChanges();
         }
     });
 
-    // ---------------- 多分頁 ----------------
-    // 別的分頁改了本機資料：這個分頁手上的是舊資料，繼續寫會蓋掉對方的修改 → 停止寫入，請使用者重新整理
-    function warnStaleTab() {
-        updateCloudStatus('offline', '別的分頁改過資料，請重新整理');
-        showToast('這個工具在別的分頁改過資料，這個分頁的修改不會存檔，請重新整理後再操作。', 'error',
-            { label: '重新整理', run: () => location.reload() });
-    }
     window.addEventListener('storage', (e) => {
-        if (e.storageArea && e.storageArea !== localStorage) return;
-        if (staleFromOtherTab || !L.isForeignLocalChange(e, LOCAL_DATA_KEY, JSON.stringify(data))) return;
-        // 已排程的雲端存檔照常送出：雲端寫入有版本比對與三方合併，不會蓋掉別的分頁的修改
-        staleFromOtherTab = true;
-        warnStaleTab();
+        try { if (e.storageArea && e.storageArea !== localStorage) return; } catch (error) { return; }
+        if (store.get(S.keys.lastUid) !== tabState.getOwner() || e.newValue === null) return;
+        if (e.key !== S.keys.data && e.key !== S.keys.stamp + tabState.getOwner()
+            && e.key !== S.keys.unsynced && e.key !== S.keys.emptied) return;
+        pullFromOtherTabs();
+        schedulePulledChanges();
     });
 
-    // 登出後不把雲端資料留在這台電腦上
-    //   清除前若還有沒上傳的修改 (別的分頁登出、憑證失效也會走到這裡)，先下載備份，不讓修改無聲消失
     function clearLocalCopy(uid) {
         clearTimeout(saveTimer);
-        if (hasUnsynced() && hasAnyData(data)) {
-            downloadJson(data, `bond_local_backup_${today()}.json`);
-            showToast('登出時還有修改沒上傳到雲端，已自動下載備份。', 'info');
-        }
         hasPendingCloudSave = false;
-        store.del(LOCAL_DATA_KEY);
-        store.del(SYNC_BASE_PREFIX + uid);
-        setUnsynced(false);
-        knownCloudStamp = null;
-        data = L.emptyData();
+        pullFromOtherTabs();
+        backupLocalIfNeeded('清除本機資料時還有修改沒上傳到雲端，已自動下載備份。');
+        data = tabState.clear(uid);
         fixCurrentAccount();
         render();
     }
@@ -370,37 +492,48 @@ document.addEventListener('DOMContentLoaded', () => {
         }
         window.onAuthStateChanged(window.firebaseAuth, async (user) => {
             const previous = currentUser;
+            authRevision++;
+            clearTimeout(saveTimer);
+            hasPendingCloudSave = false;
+            lastDirtyRetrySig = null;
+            wipeBackup = null;
+            if (previous && (!user || previous.uid !== user.uid)) clearLocalCopy(previous.uid);
             currentUser = user;
             if (user) {
                 const u = { uid: user.uid, displayName: user.displayName, photoURL: user.photoURL };
-                store.set(USER_CACHE_KEY, JSON.stringify(u), sessionStorage);
+                store.set(USER_CACHE_KEY, JSON.stringify(u), true);
                 renderAuthUI(u);
                 isCloudMode = true;
                 isCloudLoading = true;
                 updateCloudStatus('saving', '正在從雲端載入...');
                 await loadFromCloud();
             } else {
-                store.del(USER_CACHE_KEY, sessionStorage);
+                store.del(USER_CACHE_KEY, true);
                 renderAuthUI(null);
                 isCloudMode = false;
                 isCloudLoading = false;
                 updateCloudStatus('offline', '未登入 (離線模式，資料存在本機)');
-                if (previous) clearLocalCopy(previous.uid);
             }
         });
 
         $('logout-btn').addEventListener('click', async () => {
             try {
-                if (isCloudMode && currentUser && hasPendingCloudSave) {
+                const revision = authRevision;
+                pullFromOtherTabs();
+                if (canSaveToCloud() && canUploadLocalEdits(currentUser.uid)) {
                     clearTimeout(saveTimer);
                     await saveToCloud();
                 }
-                if (hasUnsynced() && hasAnyData(data)) {
+                if (revision !== authRevision) return;
+                pullFromOtherTabs();
+                let backedUp = false;
+                if (tabState.needsBackup(data) && !tabState.alreadyExported(data)) {
                     if (!confirm('有修改還沒存到雲端，登出後會從這台電腦清除。\n\n按「確定」：先下載備份再登出。\n按「取消」：不登出。')) return;
-                    downloadJson(data, `bond_tracker_${today()}.json`);
+                    pullFromOtherTabs();
+                    backedUp = backupLocalIfNeeded('登出時還有修改沒上傳到雲端，已下載備份。');
                 }
                 await window.signOut(window.firebaseAuth);
-                showToast('已登出，本機上的雲端資料已清除', 'info');
+                if (!backedUp) showToast('已登出，本機上的雲端資料已清除', 'info');
             } catch (e) { console.error(e); }
         });
 
@@ -1077,8 +1210,13 @@ document.addEventListener('DOMContentLoaded', () => {
         const level = L.parseLevel($('accountLevel').value);
         if (!name) { showToast('請輸入帳號名稱', 'error'); return; }
         if (level === null) { showToast(`等級請輸入 ${L.LEVEL_MIN}–${L.LEVEL_MAX} 的整數`, 'error'); return; }
+        const acc = editingAccountId && data.accounts.find((a) => a.id === editingAccountId);
+        if (editingAccountId && !acc) {
+            modal('accountModal').hide();
+            showToast('這個帳號已被刪除', 'info');
+            return;
+        }
         commit(() => {
-            const acc = editingAccountId && data.accounts.find((a) => a.id === editingAccountId);
             if (acc) {
                 acc.name = name;
                 acc.level = level;
@@ -1093,10 +1231,12 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // ---------------- Modal：從名單選隊友 ----------------
-    function openPickModal() {
-        const acc = currentAccount();
+    let pickAccountId = null;
+    function openPickModal(accId = currentAccountId) {
+        const acc = data.accounts.find((a) => a.id === accId);
         if (!acc) return;
         if (acc.bonds.length >= L.MAX_BONDS_PER_ACCOUNT) { showToast('一個帳號最多 3 位隊友', 'error'); return; }
+        pickAccountId = acc.id;
         const candidates = [
             ...data.accounts.filter((a) => a.id !== acc.id).map((a) => ({ ref: { type: 'account', id: a.id }, label: '👤 ' + a.name, meta: `自己的帳號・等級 ${a.level}` })),
             ...L.rosterMembers(data.roster).map(({ player, member }) => ({ ref: { type: 'player', id: member.id }, label: '🎮 ' + member.name, meta: `${L.playerName(player)}・等級 ${member.level}` })),
@@ -1125,6 +1265,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     function pickPartner(accId, ref) {
         withAccount(accId, (acc) => {
+            if (ref.type === 'player' && !L.findMember(data.roster, ref.id)) {
+                showToast('這位隊友已從名單移除', 'info');
+                return;
+            }
             if (ref.type === "account" && !L.ownPairHasRoom(data, ref.id, acc.id)) {
                 const other = data.accounts.find((a) => a.id === ref.id);
                 showToast(`${other ? other.name : "那個帳號"} 的隊伍已滿 3 位，同一段羈絆兩邊都要有位子`, "error");
@@ -1136,18 +1280,24 @@ document.addEventListener('DOMContentLoaded', () => {
                 return;
             }
             commit(() => { data.accounts = data.accounts.map((a) => (a.id === accId ? r.account : a)); });
-            const name = (findBond(currentAccount() || { bonds: [] }, r.bond.id) || r.bond).partnerGameName;
+            const saved = data.accounts.find((a) => a.id === accId);
+            const name = ((saved && findBond(saved, r.bond.id)) || r.bond).partnerGameName;
             showToast(r.resumedFrom ? `已加入 ${name}，接續之前的第 ${r.resumedFrom.cycleCount} 次` : `已加入 ${name}`);
         });
     }
 
     $('pickNewPlayer').addEventListener('click', () => {
         modal('pickModal').hide();
-        openPlayerModal(null, currentAccountId);
+        if (data.accounts.some((a) => a.id === pickAccountId)) openPlayerModal(null, pickAccountId);
     });
 
     // ---------------- Modal：調整和某位隊友的進度 ----------------
     let progressPairs = [];   // [{ accId, ref }]：每一列是「哪個帳號」和「哪位隊友」的那一段羈絆
+    const pairProgress = (entry, date) => ({
+        cycleCount: entry ? entry.cycleCount : 0,
+        totalCycles: entry ? entry.totalCycles : 0,
+        completedToday: !!entry && entry.lastCompletedDate === date,
+    });
 
     // 名單某一列要列出哪些羈絆：
     //  ・其他玩家 → 自己每個帳號和他
@@ -1201,6 +1351,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             const found = L.findPair(acc, pair.ref);
             const e = found && found.entry;
+            pair.initial = pairProgress(e, t);
             let status;
             if (!found) status = '還沒有紀錄';
             else if (found.active) {
@@ -1231,6 +1382,9 @@ document.addEventListener('DOMContentLoaded', () => {
             const pair = progressPairs[Number(row.dataset.pair)];
             const acc = pair && data.accounts.find((a) => a.id === pair.accId);
             if (!acc) continue;
+            const exists = pair.ref.type === 'account' ? data.accounts.some((a) => a.id === pair.ref.id)
+                : L.findMember(data.roster, pair.ref.id);
+            if (!exists) continue;
             const cycleRaw = row.querySelector('.p-cycle').value.trim();
             const roundsRaw = row.querySelector('.p-rounds').value.trim();
             const cycleCount = cycleRaw === '' ? 0 : L.parseIntInRange(cycleRaw, 0, L.CYCLE_LENGTH - 1);
@@ -1239,11 +1393,14 @@ document.addEventListener('DOMContentLoaded', () => {
             if (cycleCount === null) { showToast(`${pair.label}：次數請輸入 0–${L.CYCLE_LENGTH - 1}`, 'error'); return; }
             if (totalCycles === null) { showToast(`${pair.label}：輪數請輸入 0 以上的整數`, 'error'); return; }
             const found = L.findPair(acc, pair.ref);
-            const e = found && found.entry;
-            const same = e
-                ? e.cycleCount === cycleCount && e.totalCycles === totalCycles && (e.lastCompletedDate === t) === completedToday
-                : cycleCount === 0 && totalCycles === 0 && !completedToday;   // 沒紀錄又全空：不建立
-            if (!same) changes.push({ accId: acc.id, ref: pair.ref, values: { cycleCount, totalCycles, completedToday } });
+            const values = pairProgress(found && found.entry, t);
+            let changed = false;
+            Object.entries({ cycleCount, totalCycles, completedToday }).forEach(([key, value]) => {
+                if (value === pair.initial[key] || value === values[key]) return;
+                values[key] = value;
+                changed = true;
+            });
+            if (changed) changes.push({ accId: acc.id, ref: pair.ref, values });
         }
         modal('progressModal').hide();
         if (changes.length === 0) return;
@@ -1320,6 +1477,11 @@ document.addEventListener('DOMContentLoaded', () => {
             if (r.level === null) { showToast(`${r.name}：等級請輸入 ${L.LEVEL_MIN}–${L.LEVEL_MAX} 的整數`, 'error'); return; }
         }
         const existing = editingPlayerId && data.roster.find((x) => x.id === editingPlayerId);
+        if (editingPlayerId && !existing) {
+            modal('playerModal').hide();
+            showToast('這位玩家已從名單移除', 'info');
+            return;
+        }
         // 同一個社群帳號已經在名單上 → 不重複建立
         const key = L.socialKey(social);
         const dup = key && data.roster.find((x) => x !== existing && L.socialKey(x.social) === key);
@@ -1344,11 +1506,13 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         });
         modal('playerModal').hide();
-        const name = L.playerName(existing || created);
+        const saved = data.roster.find((p) => p.id === (existing || created).id);
+        if (!saved) return;
+        const name = L.playerName(saved);
         if (created && pickAfterCreateFor) {
             // 只有一個遊戲帳號 → 直接加入；有好幾個 → 回到選隊友讓使用者挑
-            if (created.members.length === 1) pickPartner(pickAfterCreateFor, { type: 'player', id: created.members[0].id });
-            else { showToast(`已把 ${name} 加入名單，請選要羈絆的遊戲帳號`); openPickModal(); }
+            if (saved.members.length === 1) pickPartner(pickAfterCreateFor, { type: 'player', id: saved.members[0].id });
+            else { showToast(`已把 ${name} 加入名單，請選要羈絆的遊戲帳號`); openPickModal(pickAfterCreateFor); }
         } else showToast(existing ? `已更新 ${name}` : `已把 ${name} 加入名單`);
     });
 
@@ -1369,12 +1533,14 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // ---------------- Modal：修改次數 ----------------
     let countsBondId = null;
+    let countsAccountId = null;
 
     function openCountsModal(bondId) {
         const acc = currentAccount();
         const b = acc && findBond(acc, bondId);
         if (!b) return;
         countsBondId = bondId;
+        countsAccountId = acc.id;
         const s = L.todayStatus(b, acc.level, data.settings, today());
         $('countsModalTitle').textContent = `修改次數 / 設定：${b.partnerGameName}`;
         $('countsSpg').value = b.staminaPerGame || '';
@@ -1390,7 +1556,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     $('countsForm').addEventListener('submit', (ev) => {
         ev.preventDefault();
-        const acc = currentAccount();
+        const acc = data.accounts.find((a) => a.id === countsAccountId);
         const b = acc && findBond(acc, countsBondId);
         if (!b) return;
         const cycleCount = L.parseIntInRange($('countsCycle').value, 0, L.CYCLE_LENGTH - 1);
@@ -1430,8 +1596,8 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!file) return;
         try {
             const parsed = JSON.parse(await file.text());
-            if (!parsed || !Array.isArray(parsed.accounts)) throw new Error('格式不符');
-            const next = L.sanitizeData(parsed);
+            const next = S.sanitizeLocalData(parsed);
+            if (!next) throw new Error('格式不符');
             if (!confirm(`載入備份會取代目前的資料（${next.accounts.length} 個帳號）；登入時雲端的資料也會一併被取代。
 
 按「確定」會先自動下載目前資料的備份，再載入。`)) return;
@@ -1461,5 +1627,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // 換日時自動重畫 (頁面開著跨過 00:00)
     setInterval(() => { if (today() !== lastRenderedDate) render(); }, 30 * 1000);
-    document.addEventListener('visibilitychange', () => { if (!document.hidden && today() !== lastRenderedDate) render(); });
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) return;
+        pullFromOtherTabs();
+        schedulePulledChanges();
+        if (today() !== lastRenderedDate) render();
+    });
 });

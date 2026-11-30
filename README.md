@@ -41,6 +41,7 @@
 | `index.html` | 頁面（Firebase 設定與共用程式在工具箱的共用檔 `shared/`） |
 | `style.css` | 樣式 |
 | `bond.js` | 計算、資料整理、三方合併（純函式，不碰 DOM） |
+| `tab-sync.js` | 多分頁與雲端同步的狀態：併入別分頁、刪光判斷（純邏輯） |
 | `script.js` | 畫面、存檔、雲端同步 |
 | `tests/` | `node --test tests/` 執行，不需要安裝套件 |
 

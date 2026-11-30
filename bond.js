@@ -879,10 +879,10 @@
         return data;
     }
 
+    const recordMap = (data) => new Map(flatten(data).map(({ key, value }) => [key, value]));
+
     // 以 id 逐筆比較：只有一邊改了 → 用改了的那邊；兩邊都改了同一筆 → 以本機為準 (計入 conflicts)
-    function mergeData(base, local, remote) {
-        const toMap = (d) => new Map(flatten(d).map((r) => [r.key, r.value]));
-        const b = toMap(base), l = toMap(local), r = toMap(remote);
+    function mergeRecords(b, l, r) {
         const keys = [...new Set([...r.keys(), ...l.keys(), ...b.keys()])];
         const merged = [];
         let conflicts = 0;
@@ -896,8 +896,21 @@
             else { v = lv; conflicts++; }
             if (v !== undefined) merged.push({ key, value: v });
         });
-        return { data: unflatten(merged), conflicts };
+        const accountKeys = new Set(merged.filter(({ key }) => key.startsWith('a:')).map(({ key }) => key));
+        let lostLocal = 0, lostRemote = 0;
+        merged.forEach(({ key, value }) => {
+            if (!(key.startsWith('b:') || key.startsWith('h:')) || accountKeys.has('a:' + value.accountId)) return;
+            if (l.has(key) && !sameRecord(l.get(key), b.get(key))) lostLocal++;
+            if (r.has(key) && !sameRecord(r.get(key), b.get(key))) lostRemote++;
+        });
+        return { data: unflatten(merged), conflicts, lostLocal, lostRemote };
     }
+
+    const mergeData = (base, local, remote) => mergeRecords(recordMap(base), recordMap(local), recordMap(remote));
+
+    // 上傳快照優先；補上基準中快照沒有的紀錄。保留隊伍與歷史的鍵，待合併完成才去重。
+    const mergeAfterCloudSave = (base, snapshot, local, remote) =>
+        mergeRecords(new Map([...recordMap(base), ...recordMap(snapshot)]), recordMap(local), recordMap(remote));
 
     const sameData = (a, b) => stableStringify(unflatten(flatten(a))) === stableStringify(unflatten(flatten(b)));
 
@@ -913,8 +926,7 @@
     // 合併訊息的衝突說明：兩邊都改過同一筆時，告訴使用者採用了這台的版本
     const conflictNote = (conflicts) => (conflicts > 0 ? `（${conflicts} 筆兩邊都改過，採用這台的版本）` : '');
 
-    // storage 事件是否代表「別的分頁改了本機資料，而且和這個分頁手上的不同」
-    //   只有別的分頁寫入才會觸發；刪除 (登出清除) 交給登入狀態處理，內容相同 (都從雲端載入同一份) 不算
+    // 只給瀏覽器快取裡 1.1.0 的 script.js 用 (新版改在 tab-sync.js 合併)，下一版可刪
     function isForeignLocalChange(event, watchedKey, currentSerialized) {
         if (!event || event.key !== watchedKey) return false;
         if (event.newValue === null || event.newValue === undefined) return false;
@@ -932,7 +944,7 @@
         makeAccount, makeBond, makePlayer, makeMember, playerName, rosterMembers, findMember, socialKey, endBond, restoreBond, legacyPlayerId, partnerRefOf, sameRef, selectPartner, undoDoneToday, findPair, setPairProgress,
         emptyData, sanitizeData, normalizeData, mirrorOwnPairs, ownPairHasRoom,
         PARTY_SIZE, scheduleGames, planPlayTogether, recordPlayTogether,
-        cloudStampOf, sameStamp, stableStringify, mergeData, sameData, countChanges, conflictNote, isForeignLocalChange,
+        cloudStampOf, sameStamp, stableStringify, mergeData, mergeAfterCloudSave, sameData, countChanges, conflictNote, isForeignLocalChange,
     };
     if (typeof module !== 'undefined' && module.exports) module.exports = api;
     else root.BondLogic = api;
