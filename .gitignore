@@ -1,8 +1,0 @@
-.claude/
-node_modules/
-*.bak
-.cache/
-
-# TEAM.md 根目錄必備忽略項（2026-11-28 全專案統一）
-__pycache__/
-*.env
